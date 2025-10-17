@@ -1,0 +1,15 @@
+{
+  "name": "github-actions-note-automation-workflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "prepare-dirs": "mkdir -p output data",
+    "note:draft": "NOTE_POST_MCP_STATE_PATH=${NOTE_STATE_PATH:-note-state.json} npx note-post-mcp save_draft --markdown_path output/article.md",
+    "note:publish": "NOTE_POST_MCP_STATE_PATH=${NOTE_STATE_PATH:-note-state.json} npx note-post-mcp publish --markdown_path output/article.md"
+  },
+  "dependencies": {
+    "@gonuts555/note-post-mcp": "^0.5.0",
+    "playwright": "^1.45.0"
+  }
+}

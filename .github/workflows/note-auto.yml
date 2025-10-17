@@ -1,0 +1,172 @@
+name: Auto Draft note Article
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "記事テーマ"
+        required: true
+      angle:
+        description: "訴求ポイント"
+        required: true
+      freshness_days:
+        description: "検索対象の新しさ（日数）"
+        required: false
+        default: "30"
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    env:
+      TOPIC: ${{ github.event.inputs.topic }}
+      ANGLE: ${{ github.event.inputs.angle }}
+      FRESHNESS_DAYS: ${{ github.event.inputs.freshness_days }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Node dependencies
+        run: |
+          npm install
+          npx playwright install chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}
+
+      - name: Prepare directories
+        run: npm run prepare-dirs
+
+      - name: Render research prompt
+        id: render_research_prompt
+        run: |
+          mkdir -p .cache
+          python scripts/render_prompt.py \
+            --template prompts/research_note_article.claude.md \
+            --out .cache/research_prompt.txt \
+            --topic "$TOPIC" \
+            --angle "$ANGLE"
+          {
+            echo "prompt<<'EOF'"
+            cat .cache/research_prompt.txt
+            echo
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate research brief with Claude
+        id: research_brief
+        uses: anthropics/claude-code-action@v1
+        with:
+          prompt: ${{ steps.render_research_prompt.outputs.prompt }}
+          claude_args: |
+            --model claude-3-5-sonnet
+            --save data/research_brief.json
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+      - name: Tavily search
+        id: tavily_search
+        run: |
+          python scripts/run_tavily.py \
+            --query "$TOPIC $ANGLE" \
+            --out data/tavily.json \
+            --max-results 6 \
+            --days "${FRESHNESS_DAYS:-0}"
+        env:
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+
+      - name: Render article prompt template
+        id: render_article_prompt
+        run: |
+          mkdir -p .cache
+          python scripts/render_prompt.py \
+            --template prompts/draft_note_article.claude.md \
+            --out .cache/draft_prompt.txt \
+            --topic "$TOPIC" \
+            --angle "$ANGLE"
+
+      - name: Assemble article prompt payload
+        id: assemble_article_prompt
+        run: |
+          python - <<'PY'
+from pathlib import Path
+
+base_prompt = Path(".cache/draft_prompt.txt").read_text(encoding="utf-8")
+research = Path("data/research_brief.json").read_text(encoding="utf-8")
+tavily = Path("data/tavily.json").read_text(encoding="utf-8")
+
+payload = f"""{base_prompt}
+
+---
+
+ここからは参考データです。記事本文には直接貼り付けず、参考として活用してください。
+
+### Research brief JSON
+{research}
+
+### Tavily sources JSON
+{tavily}
+
+出力は指定テンプレートに沿ったMarkdown本文のみとし、参考データは再掲しないでください。
+"""
+
+Path(".cache/article_prompt.txt").write_text(payload, encoding="utf-8")
+PY
+          {
+            echo "prompt<<'EOF'"
+            cat .cache/article_prompt.txt
+            echo
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Draft article with Claude
+        id: draft_article
+        uses: anthropics/claude-code-action@v1
+        with:
+          prompt: ${{ steps.assemble_article_prompt.outputs.prompt }}
+          claude_args: |
+            --model claude-3-5-sonnet
+            --save output/article.md
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+      - name: Fact-check output
+        run: |
+          python scripts/fact_check.py \
+            --draft output/article.md \
+            --research data/tavily.json \
+            --brief data/research_brief.json \
+            --out output/article_fact_checked.md \
+            --max-links 5
+
+      - name: Restore note session
+        if: ${{ secrets.NOTE_STATE_B64 != '' }}
+        run: |
+          echo "${NOTE_STATE_B64}" | base64 -d > $HOME/note-state.json
+        env:
+          NOTE_STATE_B64: ${{ secrets.NOTE_STATE_B64 }}
+
+      - name: Save draft to note
+        if: ${{ secrets.NOTE_STATE_B64 != '' }}
+        run: |
+          NOTE_POST_MCP_STATE_PATH=$HOME/note-state.json \
+            npx note-post-mcp save_draft \
+              --markdown_path output/article_fact_checked.md
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: note-article
+          path: |
+            data/research_brief.json
+            data/tavily.json
+            output/article.md
+            output/article_fact_checked.md
